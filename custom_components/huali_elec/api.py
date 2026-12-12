@@ -18,9 +18,11 @@ Endpoints used:
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 import json
 import logging
+import os
 import random
 import re
 import secrets
@@ -51,6 +53,41 @@ _LAYER_MSG_RE = re.compile(r"layer\.(?:msg|alert)\(\s*['\"]([^'\"]{1,120})['\"]"
 # 绑定接口返回的提示文案
 MSG_BIND_OK = ("绑定成功", "已绑定", "不能重复绑定")
 MSG_ROOM_UNKNOWN = "未查询到该用户"
+
+# SafeLine（长亭雷池）人机验证：
+# 平台前面挂了 WAF，第一次访问会拿到 HTTP 468 的挑战页，
+# 必须先拿到 sl-challenge-jwt cookie 才能拿到真实数据。
+# 求解由旁路的 safeline-solver 服务完成（容器里跑 Chromium 跑原生挑战页）。
+WAF_SOLVER_URL = os.environ.get(
+    "HUALI_WAF_SOLVER", "http://127.0.0.1:8099"
+)
+WAF_COOKIE: str = ""
+WAF_LOCK: asyncio.Lock | None = None
+
+
+def _is_waf_challenge(text: str) -> bool:
+    """判断响应是不是 SafeLine 挑战页。"""
+    if not text:
+        return False
+    return ".safeline" in text or "sl-challenge" in text
+
+
+async def _solve_waf() -> str:
+    """向 solver 服务要一份放行 cookie（失败返回空串）。"""
+    url = f"{WAF_SOLVER_URL.rstrip('/')}/cookies"
+    try:
+        async with aiohttp.ClientSession() as sess:
+            async with sess.get(url, timeout=aiohttp.ClientTimeout(total=120)) as resp:
+                if resp.status != 200:
+                    return ""
+                try:
+                    payload = await resp.json()
+                except ValueError:
+                    return ""
+                return str(payload.get("cookie") or "")
+    except (aiohttp.ClientError, TimeoutError) as err:
+        _LOGGER.warning("WAF 求解服务不可用: %s", err)
+        return ""
 
 
 class HualiElecError(Exception):
@@ -197,15 +234,28 @@ class HualiElecApi:
     # ------------------------------------------------------------------ http
     async def _async_get(self, path: str) -> str:
         url = f"{BASE_URL}{path}"
+        text = await self._async_get_once(path)
+        if _is_waf_challenge(text):
+            text = await self._async_get_once(path)
+        return text
+
+    async def _async_get_once(self, path: str) -> str:
+        url = f"{BASE_URL}{path}"
+        headers = {"User-Agent": USER_AGENT, "Referer": url}
+        if WAF_COOKIE:
+            headers["Cookie"] = WAF_COOKIE
         try:
             async with self._session.get(
                 url,
                 timeout=TIMEOUT,
-                headers={"User-Agent": USER_AGENT, "Referer": url},
+                headers=headers,
             ) as resp:
-                if resp.status >= 400:
+                text = await resp.text()
+                if _is_waf_challenge(text) or resp.status == 468:
+                    await self._refresh_waf_cookie()
+                if resp.status >= 400 and not _is_waf_challenge(text):
                     raise CannotConnectError(f"HTTP {resp.status} for {path}")
-                return await resp.text()
+                return text
         except aiohttp.ClientError as err:
             raise CannotConnectError(str(err)) from err
         except TimeoutError as err:  # pragma: no cover - defensive
@@ -214,24 +264,55 @@ class HualiElecApi:
     async def _async_post(
         self, path: str, data: dict[str, str], *, allow_redirects: bool = True
     ) -> tuple[int, dict[str, str], str]:
+        status, headers, text = await self._async_post_once(
+            path, data, allow_redirects=allow_redirects
+        )
+        if _is_waf_challenge(text) or status == 468:
+            status, headers, text = await self._async_post_once(
+                path, data, allow_redirects=allow_redirects
+            )
+        return status, headers, text
+
+    async def _async_post_once(
+        self, path: str, data: dict[str, str], *, allow_redirects: bool = True
+    ) -> tuple[int, dict[str, str], str]:
         url = f"{BASE_URL}{path}"
+        headers = {
+            "User-Agent": USER_AGENT,
+            "Referer": f"{BASE_URL}/Web/MWeb/index.aspx?{self._query}",
+            "X-Requested-With": "XMLHttpRequest",
+        }
+        if WAF_COOKIE:
+            headers["Cookie"] = WAF_COOKIE
         try:
             async with self._session.post(
                 url,
                 data=data,
                 timeout=TIMEOUT,
                 allow_redirects=allow_redirects,
-                headers={
-                    "User-Agent": USER_AGENT,
-                    "Referer": f"{BASE_URL}/Web/MWeb/index.aspx?{self._query}",
-                    "X-Requested-With": "XMLHttpRequest",
-                },
+                headers=headers,
             ) as resp:
-                return resp.status, dict(resp.headers), await resp.text()
+                text = await resp.text()
+                if _is_waf_challenge(text) or resp.status == 468:
+                    await self._refresh_waf_cookie()
+                return resp.status, dict(resp.headers), text
         except aiohttp.ClientError as err:
             raise CannotConnectError(str(err)) from err
         except TimeoutError as err:  # pragma: no cover - defensive
             raise CannotConnectError("timeout") from err
+
+    async def _refresh_waf_cookie(self) -> None:
+        """拿到新的放行 cookie（全局共享，多个实体共用一份）。"""
+        global WAF_COOKIE, WAF_LOCK
+        if WAF_LOCK is None:
+            WAF_LOCK = asyncio.Lock()
+        async with WAF_LOCK:
+            cookie = await _solve_waf()
+            if cookie:
+                WAF_COOKIE = cookie
+                _LOGGER.info("已获取 SafeLine 放行 cookie")
+            else:
+                _LOGGER.warning("未能获取 SafeLine 放行 cookie")
 
     async def _async_post_json(
         self, path: str, data: dict[str, Any], *, not_bound_is_soft: bool = True

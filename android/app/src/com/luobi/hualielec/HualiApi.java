@@ -1,5 +1,7 @@
 package com.luobi.hualielec;
 
+import android.content.Context;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.json.JSONTokener;
@@ -31,12 +33,24 @@ import java.util.Random;
 final class HualiApi {
 
     static final String BASE = "https://dbwx.hlsywy.com";
-    private static final String UA =
+    static final String UA =
             "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) "
                     + "Chrome/120.0 Mobile Safari/537.36 MicroMessenger/8.0.44";
 
+    /** 放行 cookie（含 sl-challenge-jwt），拿到后可以正常访问被 WAF 保护的接口。 */
+    private static volatile String wafCookie = "";
+    /** 应用上下文，解 SafeLine 挑战时要用 WebView。 */
+    private static volatile Context appCtx;
+
     static {
         CookieHandler.setDefault(new CookieManager(null, CookiePolicy.ACCEPT_ALL));
+    }
+
+    /** 记录应用上下文（拿 WebView 解挑战用）。 */
+    static void init(Context ctx) {
+        if (ctx != null) {
+            appCtx = ctx.getApplicationContext();
+        }
     }
 
     private HualiApi() {
@@ -339,6 +353,18 @@ final class HualiApi {
     }
 
     private static String get(String path) throws IOException {
+        String body = getOnce(path);
+        if (isChallenge(body)) {
+            solveChallenge();
+            body = getOnce(path);
+            if (isChallenge(body)) {
+                throw new IOException("平台人机验证未通过（SafeLine WAF）");
+            }
+        }
+        return body;
+    }
+
+    private static String getOnce(String path) throws IOException {
         HttpURLConnection c = open(path, "GET");
         try {
             int code = c.getResponseCode();
@@ -349,6 +375,18 @@ final class HualiApi {
     }
 
     private static String post(String path, String body) throws IOException {
+        String resp = postOnce(path, body);
+        if (isChallenge(resp)) {
+            solveChallenge();
+            resp = postOnce(path, body);
+            if (isChallenge(resp)) {
+                throw new IOException("平台人机验证未通过（SafeLine WAF）");
+            }
+        }
+        return resp;
+    }
+
+    private static String postOnce(String path, String body) throws IOException {
         HttpURLConnection c = open(path, "POST");
         c.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
         c.setDoOutput(true);
@@ -364,6 +402,29 @@ final class HualiApi {
         }
     }
 
+    /** SafeLine 的挑战页特征（HTTP 468）。 */
+    private static boolean isChallenge(String body) {
+        return body != null && (body.contains(".safeline") || body.contains("sl-challenge"));
+    }
+
+    /**
+     * 解一次 SafeLine 人机验证，拿到放行 cookie。
+     * 必须在子线程调用（内部会创建 WebView）。
+     */
+    private static synchronized void solveChallenge() {
+        Context ctx = appCtx;
+        if (ctx == null) {
+            return;
+        }
+        wafCookie = "";
+        // 挑战页只要任意受保护的地址即可，与具体房间无关
+        String ck = ChallengeSolver.solve(ctx,
+                BASE + "/Web/MWeb/index.aspx?memid=208&openid=probe&operatorcode=ZCSSDB");
+        if (ck != null) {
+            wafCookie = ck;
+        }
+    }
+
     private static HttpURLConnection open(String path, String method) throws IOException {
         HttpURLConnection c = (HttpURLConnection) new URL(BASE + path).openConnection();
         c.setRequestMethod(method);
@@ -373,6 +434,10 @@ final class HualiApi {
         c.setRequestProperty("User-Agent", UA);
         c.setRequestProperty("Referer", BASE + "/Web/MWeb/index.aspx");
         c.setRequestProperty("X-Requested-With", "XMLHttpRequest");
+        String ck = wafCookie;
+        if (ck != null && !ck.isEmpty()) {
+            c.setRequestProperty("Cookie", ck);
+        }
         return c;
     }
 

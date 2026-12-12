@@ -61,6 +61,7 @@ public class CheckReceiver extends BroadcastReceiver {
 
     @Override
     public void onReceive(final Context context, Intent intent) {
+        HualiApi.init(context);
         String action = intent == null ? null : intent.getAction();
         if (ACTION_TEST.equals(action)) {
             String variant = intent == null ? "" : intent.getStringExtra("variant");

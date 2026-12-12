@@ -66,6 +66,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        HualiApi.init(getApplicationContext());
         prefs = Prefs.load(getApplicationContext());
         if (prefs.openid.isEmpty()) {
             prefs.openid = HualiApi.generateOpenid();

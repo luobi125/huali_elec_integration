@@ -251,6 +251,59 @@ D EmptyNotif: requestFocusNotificationView: 0|com.luobi.hualielec|919 content: F
 
 ---
 
+## ⚠️ 平台加了 SafeLine WAF（2026-12 起）
+
+平台前面挂了 **长亭雷池 SafeLine**（响应里有 `/.safeline/static/favicon.png`），
+现在任何请求都会先拿到 **HTTP 468** 的挑战页，必须先过人机验证才能拿到真实数据：
+
+| 步骤 | SafeLine 行为 |
+|---|---|
+| 1 | 任何请求 → `468` + 下发 `sl-session` cookie + 挑战页 |
+| 2 | 页面跑 `challenge.js`：拉 `calc.wasm` 做 PoW，并用 FingerprintJS 采 canvas/WebGL/Audio 指纹 |
+| 3 | `POST /challenge/v2/api/verify`（指纹 + PoW 结果）→ 换回 JWT |
+| 4 | 写 cookie `sl-challenge-jwt`（或会话态的 `sl_jwt_session` + `sl_jwt_sign`）→ reload → 放行 |
+
+### 三个关键坑
+
+1. **不能用调试器驱动浏览器**。`challenge.js` 里有
+   `(function(){}).constructor("debugger")()` 的反调试计时检测，
+   一旦被 CDP 挂上（Playwright / `Debugger.enable`）就会无限 reload，
+   页面显示「当前环境正在被调试」，永远拿不到 JWT。
+   → 解法：**裸 CDP**（只开 `Page`/`Network`/`Storage`，绝不启用 `Debugger` 域）。
+2. **指纹必须是真浏览器产生的**。纯 Python 伪造 FingerprintJS 不可行，
+   所以解法必须是「真浏览器跑一遍原生挑战页」。
+3. **JWT 不绑 IP、不绑 TLS 指纹**（实测：NAS 上解的 cookie 在电脑上用、
+   电脑上解的 cookie 在 NAS 上用都能过），但**有效期很短**（实测十几分钟就会失效），
+   所以必须能「按需重新解」。
+
+### 两种解法（本仓库都实现了）
+
+**安卓 App**：`ChallengeSolver.java` 用**离屏 WebView** 跑一遍挑战页，
+从 `CookieManager` 读 `sl-challenge-jwt` 交给 `HttpURLConnection` 用。
+WebView 里没有调试器，天然不会触发反调试；指纹也是真 Chromium 产生的。
+
+**Home Assistant**：集成本身是纯 Python，跑不了浏览器，所以用一个旁路服务
+`tools/safeline-solver/`（容器里 Xvfb + Chromium + 裸 CDP），
+HA 遇到 468 就去问它要一份放行 cookie 再重试：
+
+```
+GET  http://127.0.0.1:8099/health   -> {"ok": true, ...}
+GET  http://127.0.0.1:8099/cookies  -> {"cookie": "sl-session=...; sl-challenge-jwt=..."}
+POST http://127.0.0.1:8099/solve    -> 强制重新解一次
+```
+
+部署（NAS / 任意 Docker 主机）：
+
+```bash
+cd tools/safeline-solver
+docker build -t safeline-solver:latest .
+docker run -d --name safeline-solver --network host \
+  --restart unless-stopped --shm-size=512m safeline-solver:latest
+curl http://127.0.0.1:8099/cookies
+```
+
+HA 侧通过环境变量 `HUALI_WAF_SOLVER` 指定求解服务地址（默认 `http://127.0.0.1:8099`）。
+
 ## 平台接口记录
 
 平台是微信 openid 体系的 ASP.NET 站点。**绑定房间不需要密码**，而且**一个房间可以绑定多个
